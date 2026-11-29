@@ -1,0 +1,11 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net11.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <IsAotCompatible>true</IsAotCompatible>
+    <Description>Filesystem content-addressed blob store (SHA-256 ids, chunked uploads, hash-verified commit).</Description>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\Cdax.Blob.Abstractions\Cdax.Blob.Abstractions.csproj" />
+  </ItemGroup>
+</Project>

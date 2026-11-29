@@ -1,0 +1,199 @@
+using System.Security.Cryptography;
+using Microsoft.Extensions.Time.Testing;
+
+namespace Cdax.Blob.Tests;
+
+public sealed class FileBlobStoreTests : IDisposable
+{
+    private readonly string _root = Path.Combine(Path.GetTempPath(), "module-blob-" + Guid.NewGuid().ToString("N"));
+    private readonly Guid _alice = Guid.NewGuid();
+    private readonly Guid _bob = Guid.NewGuid();
+    private readonly FakeTimeProvider _time = new(DateTimeOffset.UtcNow);
+
+    public void Dispose()
+    {
+        if (Directory.Exists(_root)) Directory.Delete(_root, recursive: true);
+    }
+
+    private FileBlobStore Create(int maxActive = 8, int ttlHours = 24) =>
+        new(new BlobStoreOptions { RootDirectory = _root, MaxActiveUploadsPerPrincipal = maxActive, UploadTtlHours = ttlHours }, _time);
+
+    private static string Sha(byte[] bytes) => Convert.ToHexStringLower(SHA256.HashData(bytes));
+
+    private static async Task<string> UploadAsync(FileBlobStore store, Guid owner, byte[] bytes, CancellationToken ct)
+    {
+        var session = await store.CreateUploadAsync(owner, bytes.Length, Sha(bytes), ct);
+        Assert.NotNull(session);
+        var result = await store.AppendAsync(owner, session.Id, 0, new MemoryStream(bytes), bytes.Length, ct);
+        Assert.Equal(AppendStatus.Completed, result.Status);
+        return result.Hash!;
+    }
+
+    [Fact]
+    public async Task Uploaded_blob_round_trips_and_names_its_uploader()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var store = Create();
+        var hash = await UploadAsync(store, _alice, [1, 2, 3, 4], ct);
+
+        var handle = await store.OpenAsync(hash, ct);
+        Assert.NotNull(handle);
+        Assert.Equal(4, handle.Length);
+        using (handle.Content)
+        using (var copy = new MemoryStream())
+        {
+            await handle.Content.CopyToAsync(copy, ct);
+            Assert.Equal(new byte[] { 1, 2, 3, 4 }, copy.ToArray());
+        }
+
+        Assert.True(await store.IsUploaderAsync(hash, _alice, ct));
+        Assert.False(await store.IsUploaderAsync(hash, _bob, ct));
+    }
+
+    [Fact]
+    public async Task Multi_chunk_upload_reports_progress_then_completes()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var store = Create();
+        byte[] bytes = [10, 20, 30, 40, 50];
+        var session = await store.CreateUploadAsync(_alice, bytes.Length, Sha(bytes), ct);
+        Assert.NotNull(session);
+
+        var first = await store.AppendAsync(_alice, session.Id, 0, new MemoryStream(bytes[..2]), 2, ct);
+        Assert.Equal(AppendStatus.Accepted, first.Status);
+        Assert.Equal(2, first.Offset);
+
+        var second = await store.AppendAsync(_alice, session.Id, 2, new MemoryStream(bytes[2..]), 3, ct);
+        Assert.Equal(AppendStatus.Completed, second.Status);
+        Assert.Equal(Sha(bytes), second.Hash);
+        Assert.Null(await store.GetUploadAsync(_alice, session.Id, ct));
+    }
+
+    [Fact]
+    public async Task Wrong_offset_is_rejected_with_the_held_offset()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var store = Create();
+        var session = await store.CreateUploadAsync(_alice, 4, null, ct);
+        var result = await store.AppendAsync(_alice, session!.Id, 2, new MemoryStream([1, 2]), 2, ct);
+        Assert.Equal(AppendStatus.OffsetMismatch, result.Status);
+        Assert.Equal(0, result.Offset);
+    }
+
+    [Fact]
+    public async Task A_chunk_past_the_declared_length_is_bad()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var store = Create();
+        var session = await store.CreateUploadAsync(_alice, 2, null, ct);
+        var result = await store.AppendAsync(_alice, session!.Id, 0, new MemoryStream([1, 2, 3]), 3, ct);
+        Assert.Equal(AppendStatus.BadChunk, result.Status);
+    }
+
+    [Fact]
+    public async Task A_short_body_is_bad_and_leaves_the_upload_at_its_offset()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var store = Create();
+        var session = await store.CreateUploadAsync(_alice, 4, null, ct);
+        var result = await store.AppendAsync(_alice, session!.Id, 0, new MemoryStream([1]), 3, ct);
+        Assert.Equal(AppendStatus.BadChunk, result.Status);
+        Assert.Equal(0, (await store.GetUploadAsync(_alice, session.Id, ct))!.Offset);
+    }
+
+    [Fact]
+    public async Task Only_the_owner_may_continue_an_upload()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var store = Create();
+        var session = await store.CreateUploadAsync(_alice, 1, null, ct);
+        Assert.Null(await store.GetUploadAsync(_bob, session!.Id, ct));
+        var result = await store.AppendAsync(_bob, session.Id, 0, new MemoryStream([1]), 1, ct);
+        Assert.Equal(AppendStatus.NotFound, result.Status);
+    }
+
+    [Fact]
+    public async Task A_hash_mismatch_discards_the_upload()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var store = Create();
+        var session = await store.CreateUploadAsync(_alice, 3, new string('a', 64), ct);
+        var result = await store.AppendAsync(_alice, session!.Id, 0, new MemoryStream([1, 2, 3]), 3, ct);
+        Assert.Equal(AppendStatus.HashMismatch, result.Status);
+        Assert.Null(await store.GetUploadAsync(_alice, session.Id, ct));
+    }
+
+    [Fact]
+    public async Task Active_upload_limit_is_per_owner()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var store = Create(maxActive: 1);
+        Assert.NotNull(await store.CreateUploadAsync(_alice, 10, null, ct));
+        Assert.Null(await store.CreateUploadAsync(_alice, 10, null, ct));
+        Assert.NotNull(await store.CreateUploadAsync(_bob, 10, null, ct));
+    }
+
+    [Fact]
+    public async Task Stale_uploads_are_discarded_after_the_ttl()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var store = Create(maxActive: 1, ttlHours: 24);
+        var stale = await store.CreateUploadAsync(_alice, 10, null, ct);
+        Assert.NotNull(stale);
+        Assert.Null(await store.CreateUploadAsync(_alice, 10, null, ct));
+
+        _time.Advance(TimeSpan.FromHours(25));
+        Assert.NotNull(await store.CreateUploadAsync(_alice, 10, null, ct));
+        Assert.Null(await store.GetUploadAsync(_alice, stale.Id, ct));
+    }
+
+    [Fact]
+    public async Task The_same_bytes_from_two_owners_share_one_blob_and_both_are_uploaders()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var store = Create();
+        var first = await UploadAsync(store, _alice, [5, 5, 5], ct);
+        var second = await UploadAsync(store, _bob, [5, 5, 5], ct);
+
+        Assert.Equal(first, second);
+        Assert.True(await store.IsUploaderAsync(first, _alice, ct));
+        Assert.True(await store.IsUploaderAsync(first, _bob, ct));
+    }
+
+    [Fact]
+    public async Task Ids_that_are_not_hashes_never_reach_the_filesystem()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var store = Create();
+        Assert.Null(await store.OpenAsync("../" + new string('a', 61), ct));
+        Assert.False(await store.IsUploaderAsync("../" + new string('a', 61), _alice, ct));
+        Assert.Null(await store.GetUploadAsync(_alice, "../../etc/passwd", ct));
+    }
+
+    [Fact]
+    public void Hash_and_upload_ids_must_be_hex_of_the_exact_length()
+    {
+        Assert.True(BlobIds.TryNormalizeHash(new string('A', 64), out var normalized));
+        Assert.Equal(new string('a', 64), normalized);
+        Assert.False(BlobIds.TryNormalizeHash(new string('a', 63), out _));
+        Assert.False(BlobIds.TryNormalizeHash(new string('g', 64), out _));
+        Assert.False(BlobIds.TryNormalizeUploadId(null, out _));
+        Assert.True(BlobIds.TryNormalizeUploadId(new string('0', 32), out _));
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData("   ")]
+    public void A_root_directory_is_required(string root)
+    {
+        var options = new BlobStoreOptions { RootDirectory = root };
+        Assert.Throws<ArgumentException>(() => new FileBlobStore(options, _time));
+    }
+
+    [Fact]
+    public void Limits_must_be_positive()
+    {
+        Assert.Throws<ArgumentOutOfRangeException>(() => new BlobStoreOptions { RootDirectory = _root, MaxActiveUploadsPerPrincipal = 0 }.Validate());
+        Assert.Throws<ArgumentOutOfRangeException>(() => new BlobStoreOptions { RootDirectory = _root, UploadTtlHours = 0 }.Validate());
+    }
+}
