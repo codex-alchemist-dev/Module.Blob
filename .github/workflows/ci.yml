@@ -1,0 +1,81 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  format:
+    name: Format (dotnet format, verify)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up .NET 11 SDK
+        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: 11.0.x
+      - name: Verify formatting
+        run: dotnet format Cdax.Blob.slnx --verify-no-changes
+
+  build-test:
+    name: Build and test (${{ matrix.tfm }})
+    runs-on: ubuntu-latest
+    # net12.0 is the preview target: advisory until its SDK is stable (day-zero rule, CLAUDE.md).
+    continue-on-error: ${{ matrix.advisory }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - tfm: net10.0
+            advisory: false
+            quality: ga
+          - tfm: net11.0
+            advisory: false
+            quality: ga
+          - tfm: net12.0
+            advisory: true
+            quality: preview
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up .NET SDKs and runtimes
+        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: |
+            10.0.x
+            11.0.x
+          dotnet-quality: ${{ matrix.quality }}
+        if: matrix.tfm != 'net12.0'
+      # The net12.0 preview SDK is not always on the channel yet. When it is missing, this step is skipped and the leg passes
+      # with a notice, so the advisory leg never blocks the PR for a toolchain that does not exist yet.
+      - name: Set up .NET 12 preview SDK
+        id: sdk12
+        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: 12.0.x
+          dotnet-quality: preview
+        continue-on-error: true
+        if: matrix.tfm == 'net12.0'
+      - name: Note when the preview SDK is unavailable
+        if: matrix.tfm == 'net12.0' && steps.sdk12.outcome != 'success'
+        run: echo "::notice::.NET 12 preview SDK not available on this runner; net12.0 build and tests skipped (advisory)."
+      - name: Build
+        if: matrix.tfm != 'net12.0' || steps.sdk12.outcome == 'success'
+        run: dotnet build Cdax.Blob.slnx -c Release -p:TargetFrameworks=${{ matrix.tfm }}
+      - name: Test
+        if: matrix.tfm != 'net12.0' || steps.sdk12.outcome == 'success'
+        run: dotnet test tests/Cdax.Blob.Tests/Cdax.Blob.Tests.csproj -c Release -f ${{ matrix.tfm }}
