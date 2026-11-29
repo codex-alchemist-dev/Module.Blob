@@ -60,13 +60,22 @@ jobs:
             11.0.x
           dotnet-quality: ${{ matrix.quality }}
         if: matrix.tfm != 'net12.0'
+      # The net12.0 preview SDK is not always on the channel yet. When it is missing, this step is skipped and the leg passes
+      # with a notice, so the advisory leg never blocks the PR for a toolchain that does not exist yet.
       - name: Set up .NET 12 preview SDK
+        id: sdk12
         uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
           dotnet-version: 12.0.x
           dotnet-quality: preview
+        continue-on-error: true
         if: matrix.tfm == 'net12.0'
+      - name: Note when the preview SDK is unavailable
+        if: matrix.tfm == 'net12.0' && steps.sdk12.outcome != 'success'
+        run: echo "::notice::.NET 12 preview SDK not available on this runner; net12.0 build and tests skipped (advisory)."
       - name: Build
+        if: matrix.tfm != 'net12.0' || steps.sdk12.outcome == 'success'
         run: dotnet build Cdax.Blob.slnx -c Release -p:TargetFrameworks=${{ matrix.tfm }}
       - name: Test
+        if: matrix.tfm != 'net12.0' || steps.sdk12.outcome == 'success'
         run: dotnet test tests/Cdax.Blob.Tests/Cdax.Blob.Tests.csproj -c Release -f ${{ matrix.tfm }}
