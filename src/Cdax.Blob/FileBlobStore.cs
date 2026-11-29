@@ -112,6 +112,35 @@ public sealed class FileBlobStore : IBlobStore
     }
 
     /// <inheritdoc />
+    public async ValueTask<string?> StoreAsync(Guid owner, Stream content, long length, string? declaredSha256, CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(content);
+        if (length < 0) return null;
+        var session = await CreateUploadAsync(owner, length, declaredSha256, ct).ConfigureAwait(false);
+        if (session is null) return null;
+        var result = await AppendAsync(owner, session.Id, 0, content, length, ct).ConfigureAwait(false);
+        return result.Status == AppendStatus.Completed ? result.Hash : null;
+    }
+
+    /// <inheritdoc />
+    public ValueTask<bool> ExistsAsync(string hash, CancellationToken ct)
+    {
+        if (!BlobIds.TryNormalizeHash(hash, out var h)) return ValueTask.FromResult(false);
+        return ValueTask.FromResult(File.Exists(BlobPath(h)));
+    }
+
+    /// <inheritdoc />
+    public ValueTask<bool> DeleteAsync(string hash, CancellationToken ct)
+    {
+        if (!BlobIds.TryNormalizeHash(hash, out var h)) return ValueTask.FromResult(false);
+        var path = BlobPath(h);
+        if (!File.Exists(path)) return ValueTask.FromResult(false);
+        File.Delete(path);
+        File.Delete(path + ".owners");
+        return ValueTask.FromResult(true);
+    }
+
+    /// <inheritdoc />
     public ValueTask<BlobHandle?> OpenAsync(string hash, CancellationToken ct)
     {
         if (!BlobIds.TryNormalizeHash(hash, out var h)) return ValueTask.FromResult<BlobHandle?>(null);

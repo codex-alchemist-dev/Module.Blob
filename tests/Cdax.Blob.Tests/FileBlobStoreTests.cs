@@ -181,6 +181,60 @@ public sealed class FileBlobStoreTests : IDisposable
         Assert.True(BlobIds.TryNormalizeUploadId(new string('0', 32), out _));
     }
 
+    [Fact]
+    public async Task StoreAsync_commits_in_one_call_and_names_the_uploader()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var store = Create();
+        byte[] bytes = [3, 1, 4, 1, 5];
+        var hash = await store.StoreAsync(_alice, new MemoryStream(bytes), bytes.Length, Sha(bytes), ct);
+        Assert.Equal(Sha(bytes), hash);
+        Assert.True(await store.ExistsAsync(hash!, ct));
+        Assert.True(await store.IsUploaderAsync(hash!, _alice, ct));
+        Assert.False(await store.IsUploaderAsync(hash!, _bob, ct));
+    }
+
+    [Fact]
+    public async Task StoreAsync_returns_null_on_hash_mismatch_or_short_stream()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var store = Create();
+        Assert.Null(await store.StoreAsync(_alice, new MemoryStream([1, 2, 3]), 3, new string('a', 64), ct));
+        Assert.Null(await store.StoreAsync(_alice, new MemoryStream([1]), 3, null, ct));
+        Assert.Null(await store.StoreAsync(_alice, new MemoryStream([1]), -1, null, ct));
+    }
+
+    [Fact]
+    public async Task StoreAsync_returns_null_when_the_owner_is_at_the_upload_limit()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var store = Create(maxActive: 1);
+        Assert.NotNull(await store.CreateUploadAsync(_alice, 10, null, ct));
+        Assert.Null(await store.StoreAsync(_alice, new MemoryStream([1]), 1, null, ct));
+    }
+
+    [Fact]
+    public async Task ExistsAsync_is_false_for_malformed_or_unknown_hashes()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var store = Create();
+        Assert.False(await store.ExistsAsync("not-a-hash", ct));
+        Assert.False(await store.ExistsAsync(new string('b', 64), ct));
+    }
+
+    [Fact]
+    public async Task DeleteAsync_removes_the_blob_and_its_uploader_records()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var store = Create();
+        var hash = await UploadAsync(store, _alice, [7, 7], ct);
+        Assert.True(await store.DeleteAsync(hash, ct));
+        Assert.False(await store.ExistsAsync(hash, ct));
+        Assert.False(await store.IsUploaderAsync(hash, _alice, ct));
+        Assert.Null(await store.OpenAsync(hash, ct));
+        Assert.False(await store.DeleteAsync(hash, ct));
+    }
+
     [Theory]
     [InlineData("")]
     [InlineData("   ")]

@@ -1,0 +1,9 @@
+<Project>
+  <!-- Nearest Directory.Build.props only: import the repo root first, so the shared settings still apply under src/. -->
+  <Import Project="$([MSBuild]::GetPathOfFileAbove('Directory.Build.props', '$(MSBuildThisFileDirectory)../'))" />
+  <PropertyGroup>
+    <!-- Public API documentation is part of the contract: every public member in a library needs XML docs (CS1591 is an error). -->
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <WarningsAsErrors>$(WarningsAsErrors);CS1591</WarningsAsErrors>
+  </PropertyGroup>
+</Project>

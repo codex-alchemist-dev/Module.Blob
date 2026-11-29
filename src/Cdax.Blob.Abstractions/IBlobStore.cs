@@ -61,6 +61,22 @@ public interface IBlobStore
 
     /// <summary>Whether <paramref name="principal"/> uploaded (or re-uploaded) the blob.</summary>
     ValueTask<bool> IsUploaderAsync(string hash, Guid principal, CancellationToken ct);
+
+    /// <summary>
+    /// Stores a complete blob in one call: reads exactly <paramref name="length"/> bytes from <paramref name="content"/>,
+    /// hashes them, and commits them under the hash. Returns null when the bytes do not match <paramref name="declaredSha256"/>
+    /// (when given), when the stream ends early, or when <paramref name="length"/> is negative.
+    /// </summary>
+    ValueTask<string?> StoreAsync(Guid owner, Stream content, long length, string? declaredSha256, CancellationToken ct);
+
+    /// <summary>Whether a committed blob with this hash exists. A malformed hash returns false.</summary>
+    ValueTask<bool> ExistsAsync(string hash, CancellationToken ct);
+
+    /// <summary>
+    /// Removes a committed blob and its uploader records. Returns false when no such blob exists. Callers use this for
+    /// retention expiry and erasure; the store does not decide when to delete.
+    /// </summary>
+    ValueTask<bool> DeleteAsync(string hash, CancellationToken ct);
 }
 
 /// <summary>Validation of identifiers that reach the filesystem.</summary>
