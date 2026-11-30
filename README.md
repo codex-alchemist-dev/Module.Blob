@@ -4,7 +4,7 @@ A content-addressed blob store for .NET. A blob id is the lowercase hex SHA-256 
 Uploads arrive in chunks, are hash-checked when the last chunk lands, and are then committed. Reading, existence checks and
 deletion are part of the same contract.
 
-- Targets: .NET 10 (LTS) and .NET 11 (current stable). A .NET 12 preview build runs in CI as an advisory check.
+- Targets: .NET 11 (current stable) and the .NET 12 preview (advisory; runs in CI as an advisory check).
 - Dependencies: none. The library uses only the .NET base class library. It is AOT-compatible.
 - Scope: pure storage. It does not decide who may read a blob, when to delete one, or what a blob means. Hosts do that.
 
