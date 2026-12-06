@@ -12,11 +12,13 @@ public sealed class FileBlobStore : IBlobStore
 {
     private const int _stripes = 64;
 
+    // The locks: one stripe per upload id, then one per blob hash (committing), then one that serialises upload creation.
+
     private readonly string _blobs;
     private readonly string _uploads;
     private readonly BlobStoreOptions _options;
     private readonly TimeProvider _time;
-    private readonly SemaphoreSlim[] _locks = [.. Enumerable.Range(0, _stripes).Select(_ => new SemaphoreSlim(1, 1))];
+    private readonly SemaphoreSlim[] _locks = [.. Enumerable.Range(0, (2 * _stripes) + 1).Select(_ => new SemaphoreSlim(1, 1))];
 
     /// <summary>Creates the store and its directories.</summary>
     public FileBlobStore(BlobStoreOptions options, TimeProvider time)
@@ -39,10 +41,28 @@ public sealed class FileBlobStore : IBlobStore
 
     private string BlobPath(string hash) => Path.Combine(_blobs, hash[..2], hash);
 
+    private SemaphoreSlim CommitLockFor(string hash) => _locks[_stripes + (int)((uint)hash.GetHashCode(StringComparison.Ordinal) % _stripes)];
+
     private SemaphoreSlim LockFor(string id) => _locks[(uint)id.GetHashCode(StringComparison.Ordinal) % _stripes];
 
     /// <inheritdoc />
     public async ValueTask<UploadSession?> CreateUploadAsync(Guid owner, long length, string? declaredSha256, CancellationToken ct)
+    {
+        // Counting the principal's uploads and making the new one is one step: without the gate a burst of creations all counted
+        // below the quota and each went on to make its own session.
+        var createGate = _locks[2 * _stripes];
+        await createGate.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            return await CreateUploadLockedAsync(owner, length, declaredSha256, ct).ConfigureAwait(false);
+        }
+        finally
+        {
+            createGate.Release();
+        }
+    }
+
+    private async ValueTask<UploadSession?> CreateUploadLockedAsync(Guid owner, long length, string? declaredSha256, CancellationToken ct)
     {
         var cutoff = (_time.GetUtcNow() - TimeSpan.FromHours(_options.UploadTtlHours)).UtcDateTime;
         var held = 0;
@@ -87,6 +107,14 @@ public sealed class FileBlobStore : IBlobStore
         {
             var session = await ReadMetaAsync(id, ct).ConfigureAwait(false);
             if (session is null || session.Owner != owner) return new(AppendStatus.NotFound, 0, null);
+
+            // Every byte is already on disk and only the commit is missing (the request that sent the last chunk was aborted between
+            // the write and the rename). Finish it, whatever this request carries, instead of refusing every retry for good.
+            if (session.Offset == session.Length && session.Length > 0)
+            {
+                return await CommitAsync(session, ct).ConfigureAwait(false);
+            }
+
             if (offset != session.Offset) return new(AppendStatus.OffsetMismatch, session.Offset, null);
             if (count < 0 || offset + count > session.Length) return new(AppendStatus.BadChunk, session.Offset, null);
 
@@ -166,9 +194,20 @@ public sealed class FileBlobStore : IBlobStore
         var owners = BlobPath(h) + ".owners";
         if (!File.Exists(owners)) return false;
         var text = principal.ToString("N");
-        foreach (var line in await File.ReadAllLinesAsync(owners, ct).ConfigureAwait(false))
+
+        // Read under the commit gate, so a commit appending to the sidecar cannot make this read fail on a sharing violation.
+        var commitGate = CommitLockFor(h);
+        await commitGate.WaitAsync(ct).ConfigureAwait(false);
+        try
         {
-            if (line == text) return true;
+            foreach (var line in await File.ReadAllLinesAsync(owners, ct).ConfigureAwait(false))
+            {
+                if (line == text) return true;
+            }
+        }
+        finally
+        {
+            commitGate.Release();
         }
 
         return false;
@@ -190,6 +229,23 @@ public sealed class FileBlobStore : IBlobStore
 
         var target = BlobPath(actual);
         Directory.CreateDirectory(Path.GetDirectoryName(target)!);
+
+        // Uploads of the same bytes commit one at a time: side by side they raced on the owner sidecar and on the rename, and the
+        // loser was told the volume had failed.
+        var commitGate = CommitLockFor(actual);
+        await commitGate.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            return await PlaceAsync(session, actual, target, ct).ConfigureAwait(false);
+        }
+        finally
+        {
+            commitGate.Release();
+        }
+    }
+
+    private async ValueTask<AppendResult> PlaceAsync(UploadSession session, string actual, string target, CancellationToken ct)
+    {
         if (File.Exists(target)) File.Delete(Part(session.Id));
         else File.Move(Part(session.Id), target);
         await File.AppendAllTextAsync(target + ".owners", session.Owner.ToString("N") + "\n", ct).ConfigureAwait(false);
@@ -228,7 +284,17 @@ public sealed class FileBlobStore : IBlobStore
         long total = 0;
         while (total < count)
         {
-            var read = await source.ReadAsync(buffer.AsMemory(0, (int)Math.Min(buffer.Length, count - total)), ct).ConfigureAwait(false);
+            int read;
+            try
+            {
+                read = await source.ReadAsync(buffer.AsMemory(0, (int)Math.Min(buffer.Length, count - total)), ct).ConfigureAwait(false);
+            }
+            catch (IOException)
+            {
+                // The client's body broke or ended before its declared length: a short chunk, not a failure of the volume.
+                break;
+            }
+
             if (read == 0) break;
             await target.WriteAsync(buffer.AsMemory(0, read), ct).ConfigureAwait(false);
             total += read;

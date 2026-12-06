@@ -235,6 +235,119 @@ public sealed class FileBlobStoreTests : IDisposable
         Assert.False(await store.DeleteAsync(hash, ct));
     }
 
+    [Fact]
+    public async Task RacingCommitsOfTheSameBytesBothSucceed()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var store = Create(maxActive: 64);
+        var bytes = RandomNumberGenerator.GetBytes(4096);
+        for (var round = 0; round < 20; round++)
+        {
+            bytes = RandomNumberGenerator.GetBytes(4096);
+            var sessions = new List<UploadSession>();
+            for (var i = 0; i < 8; i++)
+            {
+                var owner = Guid.NewGuid();
+                var session = await store.CreateUploadAsync(owner, bytes.Length, Sha(bytes), ct);
+                Assert.NotNull(session);
+                sessions.Add(session);
+            }
+
+            var results = await Task.WhenAll(sessions.Select(s => Task.Run(
+                async () =>
+                {
+                    var result = await store.AppendAsync(s.Owner, s.Id, 0, new MemoryStream(bytes), bytes.Length, ct);
+                    var reads = 0;
+                    while (reads++ < 5) _ = await store.IsUploaderAsync(Sha(bytes), s.Owner, ct);
+                    return result;
+                },
+                ct)));
+
+            Assert.All(results, r => Assert.Equal(AppendStatus.Completed, r.Status));
+            foreach (var s in sessions) Assert.True(await store.IsUploaderAsync(Sha(bytes), s.Owner, ct));
+        }
+    }
+
+    [Fact]
+    public async Task ConcurrentCreationsDoNotExceedTheQuota()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var store = Create(maxActive: 3);
+        var results = await Task.WhenAll(Enumerable.Range(0, 24).Select(_ => Task.Run(
+            async () => await store.CreateUploadAsync(_alice, 10, null, ct), ct)));
+        Assert.Equal(3, results.Count(r => r is not null));
+    }
+
+    [Fact]
+    public async Task ACompleteButUncommittedUploadIsFinishedOnTheNextPatch()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var store = Create();
+        byte[] bytes = [9, 8, 7, 6];
+        var session = await store.CreateUploadAsync(_alice, bytes.Length, Sha(bytes), ct);
+        Assert.NotNull(session);
+
+        // The request that sent the last chunk died after the write and before the commit: the part file is full, the meta remains.
+        await File.WriteAllBytesAsync(Path.Combine(_root, "uploads", session.Id + ".part"), bytes, ct);
+        var held = await store.GetUploadAsync(_alice, session.Id, ct);
+        Assert.Equal(bytes.Length, held!.Offset);
+
+        // The client retries the last chunk from where it believes the upload stands, which is not the offset the server holds.
+        var result = await store.AppendAsync(_alice, session.Id, 2, new MemoryStream(bytes[2..]), 2, ct);
+        Assert.Equal(AppendStatus.Completed, result.Status);
+        Assert.Equal(Sha(bytes), result.Hash);
+        Assert.True(await store.ExistsAsync(result.Hash!, ct));
+        Assert.True(await store.IsUploaderAsync(result.Hash!, _alice, ct));
+        Assert.Null(await store.GetUploadAsync(_alice, session.Id, ct));
+    }
+
+    private sealed class BreakingStream(byte[] first) : Stream
+    {
+        private int _sent;
+
+        public override bool CanRead => true;
+
+        public override bool CanSeek => false;
+
+        public override bool CanWrite => false;
+
+        public override long Length => throw new NotSupportedException();
+
+        public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
+
+        public override void Flush()
+        {
+        }
+
+        public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            if (_sent >= first.Length) throw new IOException("The request body broke.");
+            var n = Math.Min(buffer.Length, first.Length - _sent);
+            first.AsMemory(_sent, n).CopyTo(buffer);
+            _sent += n;
+            return ValueTask.FromResult(n);
+        }
+
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+
+        public override void SetLength(long value) => throw new NotSupportedException();
+
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+    }
+
+    [Fact]
+    public async Task ABrokenSourceStreamMidChunkIsAShortChunkNotAnError()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var store = Create();
+        var session = await store.CreateUploadAsync(_alice, 8, null, ct);
+        var result = await store.AppendAsync(_alice, session!.Id, 0, new BreakingStream([1, 2]), 8, ct);
+        Assert.Equal(AppendStatus.BadChunk, result.Status);
+        Assert.Equal(0, (await store.GetUploadAsync(_alice, session.Id, ct))!.Offset);
+    }
+
     [Theory]
     [InlineData("")]
     [InlineData("   ")]
