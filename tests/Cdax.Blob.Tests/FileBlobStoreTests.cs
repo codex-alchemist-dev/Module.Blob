@@ -363,4 +363,86 @@ public sealed class FileBlobStoreTests : IDisposable
         Assert.Throws<ArgumentOutOfRangeException>(() => new BlobStoreOptions { RootDirectory = _root, MaxActiveUploadsPerPrincipal = 0 }.Validate());
         Assert.Throws<ArgumentOutOfRangeException>(() => new BlobStoreOptions { RootDirectory = _root, UploadTtlHours = 0 }.Validate());
     }
+
+    [Fact]
+    public async Task A_volume_wiped_while_running_heals_on_the_next_upload()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var store = Create();
+        await UploadAsync(store, _alice, [1, 2, 3], ct);
+        Directory.Delete(_root, recursive: true);
+
+        var hash = await UploadAsync(store, _alice, [4, 5, 6, 7], ct);
+        Assert.True(await store.ExistsAsync(hash, ct));
+    }
+
+    [Fact]
+    public async Task A_storage_failure_during_commit_reports_unavailable_and_the_last_chunk_can_be_resent()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var store = Create();
+        var data = new byte[150];
+        Random.Shared.NextBytes(data);
+        var sha = Sha(data);
+        var session = await store.CreateUploadAsync(_alice, data.Length, sha, ct);
+        Assert.NotNull(session);
+        Assert.Equal(AppendStatus.Accepted, (await store.AppendAsync(_alice, session.Id, 0, new MemoryStream(data[..100]), 100, ct)).Status);
+
+        // A file where the blob's fan-out directory must go fails the commit the way a full or read-only volume does.
+        var blocker = Path.Combine(_root, "blobs", sha[..2]);
+        await File.WriteAllTextAsync(blocker, "in the way", ct);
+
+        var failed = await store.AppendAsync(_alice, session.Id, 100, new MemoryStream(data[100..]), 50, ct);
+        Assert.Equal(AppendStatus.StorageUnavailable, failed.Status);
+        Assert.Equal(100, failed.Offset);
+        Assert.Equal(100, new FileInfo(Path.Combine(_root, "uploads", session.Id + ".part")).Length);
+
+        File.Delete(blocker);
+        var retried = await store.AppendAsync(_alice, session.Id, 100, new MemoryStream(data[100..]), 50, ct);
+        Assert.Equal(AppendStatus.Completed, retried.Status);
+        Assert.True(await store.IsUploaderAsync(sha, _alice, ct));
+    }
+
+    [Fact]
+    public async Task A_failed_session_creation_throws_an_IO_error_and_the_store_heals_afterwards()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var store = Create();
+        await UploadAsync(store, _alice, [1], ct);
+
+        // Replace the uploads directory with a file so creating a session fails.
+        var uploads = Path.Combine(_root, "uploads");
+        Directory.Delete(uploads, recursive: true);
+        await File.WriteAllTextAsync(uploads, "in the way", ct);
+
+        await Assert.ThrowsAnyAsync<IOException>(async () => await store.CreateUploadAsync(_alice, 3, null, ct));
+        File.Delete(uploads);
+
+        // The store heals once the volume is back.
+        Assert.NotNull(await store.CreateUploadAsync(_alice, 3, null, ct));
+    }
+
+    [Fact]
+    public async Task The_owner_record_is_written_before_the_blob_is_placed()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var store = Create();
+        var data = new byte[] { 9, 8, 7 };
+        var sha = Sha(data);
+        var session = await store.CreateUploadAsync(_alice, data.Length, sha, ct);
+        Assert.NotNull(session);
+
+        // Block the blob path itself with a directory: the move fails. With the owner record first, the sidecar exists but no
+        // blob does; the old order could commit a blob with no readable owner.
+        var target = Path.Combine(_root, "blobs", sha[..2], sha);
+        Directory.CreateDirectory(target);
+        var failed = await store.AppendAsync(_alice, session.Id, 0, new MemoryStream(data), data.Length, ct);
+        Assert.Equal(AppendStatus.StorageUnavailable, failed.Status);
+        Assert.True(File.Exists(target + ".owners"));
+
+        Directory.Delete(target);
+        var retried = await store.AppendAsync(_alice, session.Id, 0, new MemoryStream(data), data.Length, ct);
+        Assert.Equal(AppendStatus.Completed, retried.Status);
+        Assert.True(await store.IsUploaderAsync(sha, _alice, ct));
+    }
 }
