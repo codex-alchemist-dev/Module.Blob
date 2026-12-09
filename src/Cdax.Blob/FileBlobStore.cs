@@ -31,6 +31,12 @@ public sealed class FileBlobStore : IBlobStore
         var root = Path.GetFullPath(options.RootDirectory);
         _blobs = Path.Combine(root, "blobs");
         _uploads = Path.Combine(root, "uploads");
+        EnsureDirectories();
+    }
+
+    /// <summary>Creates the store's directories. Idempotent, and called again before every new upload so a volume that was unmounted, wiped or restored while the host ran heals without a restart.</summary>
+    private void EnsureDirectories()
+    {
         Directory.CreateDirectory(_blobs);
         Directory.CreateDirectory(_uploads);
     }
@@ -64,6 +70,7 @@ public sealed class FileBlobStore : IBlobStore
 
     private async ValueTask<UploadSession?> CreateUploadLockedAsync(Guid owner, long length, string? declaredSha256, CancellationToken ct)
     {
+        EnsureDirectories();
         var cutoff = (_time.GetUtcNow() - TimeSpan.FromHours(_options.UploadTtlHours)).UtcDateTime;
         var held = 0;
         foreach (var meta in Directory.EnumerateFiles(_uploads, "*.meta"))
@@ -84,8 +91,18 @@ public sealed class FileBlobStore : IBlobStore
 
         var newId = Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(16));
         var text = string.Join('\n', owner.ToString("N"), length.ToString(CultureInfo.InvariantCulture), declaredSha256 ?? string.Empty);
-        await File.WriteAllTextAsync(Meta(newId), text, ct).ConfigureAwait(false);
-        await using (new FileStream(Part(newId), FileMode.CreateNew, FileAccess.Write)) { }
+        try
+        {
+            await File.WriteAllTextAsync(Meta(newId), text, ct).ConfigureAwait(false);
+            await using (new FileStream(Part(newId), FileMode.CreateNew, FileAccess.Write)) { }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            // A full or read-only volume: leave no half-made session behind (an orphan .meta with no .part), then let the caller report it.
+            TryDiscard(newId);
+            throw;
+        }
+
         return new UploadSession(newId, owner, length, 0, declaredSha256);
     }
 
@@ -112,26 +129,36 @@ public sealed class FileBlobStore : IBlobStore
             // the write and the rename). Finish it, whatever this request carries, instead of refusing every retry for good.
             if (session.Offset == session.Length && session.Length > 0)
             {
-                return await CommitAsync(session, ct).ConfigureAwait(false);
+                return await CommitGuardedAsync(session, null, ct).ConfigureAwait(false);
             }
 
             if (offset != session.Offset) return new(AppendStatus.OffsetMismatch, session.Offset, null);
             if (count < 0 || offset + count > session.Length) return new(AppendStatus.BadChunk, session.Offset, null);
 
-            await using (var part = new FileStream(Part(id), FileMode.Open, FileAccess.Write, FileShare.None))
+            try
             {
-                part.Seek(offset, SeekOrigin.Begin);
-                var written = await CopyExactAsync(body, part, count, ct).ConfigureAwait(false);
-                if (written != count)
+                await using (var part = new FileStream(Part(id), FileMode.Open, FileAccess.Write, FileShare.None))
                 {
-                    part.SetLength(offset);
-                    return new(AppendStatus.BadChunk, offset, null);
+                    part.Seek(offset, SeekOrigin.Begin);
+                    var written = await CopyExactAsync(body, part, count, ct).ConfigureAwait(false);
+                    if (written != count)
+                    {
+                        part.SetLength(offset);
+                        return new(AppendStatus.BadChunk, offset, null);
+                    }
                 }
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                // The volume is full, read-only or gone. Drop the half-written chunk so the upload stays at the last good offset and
+                // the client can resend the chunk once space returns.
+                TryTruncate(id, offset);
+                return new(AppendStatus.StorageUnavailable, offset, null);
             }
 
             var total = offset + count;
             if (total < session.Length) return new(AppendStatus.Accepted, total, null);
-            return await CommitAsync(session, ct).ConfigureAwait(false);
+            return await CommitGuardedAsync(session, offset, ct).ConfigureAwait(false);
         }
         finally
         {
@@ -213,6 +240,29 @@ public sealed class FileBlobStore : IBlobStore
         return false;
     }
 
+    /// <summary>
+    /// Commits, turning a storage failure into <see cref="AppendStatus.StorageUnavailable"/>. When <paramref name="chunkStart"/> is
+    /// given the final chunk is dropped so the client resends it; when null (a finished part file) the bytes stay and the next patch
+    /// retries the commit.
+    /// </summary>
+    private async ValueTask<AppendResult> CommitGuardedAsync(UploadSession session, long? chunkStart, CancellationToken ct)
+    {
+        try
+        {
+            return await CommitAsync(session, ct).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            if (chunkStart is { } start)
+            {
+                TryTruncate(session.Id, start);
+                return new(AppendStatus.StorageUnavailable, start, null);
+            }
+
+            return new(AppendStatus.StorageUnavailable, session.Offset, null);
+        }
+    }
+
     private async ValueTask<AppendResult> CommitAsync(UploadSession session, CancellationToken ct)
     {
         string actual;
@@ -246,9 +296,12 @@ public sealed class FileBlobStore : IBlobStore
 
     private async ValueTask<AppendResult> PlaceAsync(UploadSession session, string actual, string target, CancellationToken ct)
     {
+
+        // The owner record goes first: if the volume fills here the blob is not yet in place and the commit can be retried. The
+        // other order left a committed blob nobody could read. An owner line with no blob is harmless (the blob is simply absent).
+        await File.AppendAllTextAsync(target + ".owners", session.Owner.ToString("N") + "\n", ct).ConfigureAwait(false);
         if (File.Exists(target)) File.Delete(Part(session.Id));
         else File.Move(Part(session.Id), target);
-        await File.AppendAllTextAsync(target + ".owners", session.Owner.ToString("N") + "\n", ct).ConfigureAwait(false);
         File.Delete(Meta(session.Id));
         return new(AppendStatus.Completed, session.Length, actual);
     }
@@ -270,6 +323,31 @@ public sealed class FileBlobStore : IBlobStore
         var declared = lines.Length > 2 && lines[2].Length > 0 ? lines[2] : null;
         var part = new FileInfo(Part(id));
         return part.Exists ? new UploadSession(id, owner, length, part.Length, declared) : null;
+    }
+
+    private void TryTruncate(string id, long length)
+    {
+        try
+        {
+            using var part = new FileStream(Part(id), FileMode.Open, FileAccess.Write, FileShare.None);
+            part.SetLength(length);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            // Best effort: the next HEAD reports whatever length the file really has.
+        }
+    }
+
+    private void TryDiscard(string id)
+    {
+        try
+        {
+            Discard(id);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            // Best effort; the TTL sweep removes leftovers.
+        }
     }
 
     private void Discard(string id)
