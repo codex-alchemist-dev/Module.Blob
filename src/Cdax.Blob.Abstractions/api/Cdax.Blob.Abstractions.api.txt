@@ -5,7 +5,6 @@ F:Cdax.Blob.AppendStatus.Completed
 F:Cdax.Blob.AppendStatus.HashMismatch
 F:Cdax.Blob.AppendStatus.NotFound
 F:Cdax.Blob.AppendStatus.OffsetMismatch
-F:Cdax.Blob.AppendStatus.value__
 M:Cdax.Blob.AppendResult.#ctor(Cdax.Blob.AppendStatus,System.Int64,System.String)
 M:Cdax.Blob.AppendResult.Deconstruct(Cdax.Blob.AppendStatus&,System.Int64&,System.String&)
 M:Cdax.Blob.AppendResult.Equals(Cdax.Blob.AppendResult)
