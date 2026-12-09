@@ -9,7 +9,7 @@ public sealed class BlobAbstractionsApiContract : ModuleApiSurfaceContractTests
 {
     protected override Assembly ModuleAssembly => typeof(IBlobStore).Assembly;
 
-    protected override ModuleApiVersion ApiVersion => new(1, 0, 0);
+    protected override ModuleApiVersion ApiVersion => new(1, 1, 0);
 
     protected override string SnapshotPath => ModuleContractPaths.ApiSnapshot("Cdax.Blob.Abstractions");
 }
