@@ -54,6 +54,7 @@ switch (result.Status)
     case AppendStatus.OffsetMismatch: /* resume from result.Offset */ break;
     case AppendStatus.HashMismatch:   /* upload discarded */ break;
     case AppendStatus.BadChunk:       /* bad length or short body */ break;
+    case AppendStatus.StorageUnavailable: /* volume full or gone; resend the chunk later (callers map this to 507) */ break;
     case AppendStatus.NotFound:       /* no such upload for this owner */ break;
 }
 ```

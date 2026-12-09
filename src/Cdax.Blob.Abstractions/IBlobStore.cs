@@ -28,6 +28,9 @@ public enum AppendStatus
 
     /// <summary>The assembled bytes do not match the declared hash; the upload is discarded.</summary>
     HashMismatch,
+
+    /// <summary>The storage volume refused the write (full, read-only or gone). The upload keeps its last good offset, so the chunk can be resent.</summary>
+    StorageUnavailable,
 }
 
 /// <summary>Result of <see cref="IBlobStore.AppendAsync"/>.</summary>
@@ -47,7 +50,7 @@ public sealed record BlobHandle(Stream Content, long Length);
 /// </summary>
 public interface IBlobStore
 {
-    /// <summary>Opens an upload, or returns null when the principal holds too many unfinished ones.</summary>
+    /// <summary>Opens an upload, or returns null when the principal holds too many unfinished ones. Throws <see cref="IOException"/> when the storage volume refuses the write (callers map that to a storage-unavailable answer).</summary>
     ValueTask<UploadSession?> CreateUploadAsync(Guid owner, long length, string? declaredSha256, CancellationToken ct);
 
     /// <summary>The upload when it exists and belongs to <paramref name="owner"/>.</summary>
